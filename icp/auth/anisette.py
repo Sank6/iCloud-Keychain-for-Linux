@@ -27,8 +27,6 @@ class Anisette:
         "X-Apple-I-TimeZone",
         "X-Apple-Locale",
     )
-    # One sync makes dozens of Apple calls; a server that launches a process per request
-    # (Anisette-on-Wine: ~4 s each) would otherwise dominate the run.
     _REUSE_SECONDS = 20.0
 
     def __init__(self, url: str | None = None, *, timeout: int = 20):
