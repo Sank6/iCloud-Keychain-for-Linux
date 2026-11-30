@@ -16,4 +16,13 @@ if [ ! -x "$PY" ]; then
 fi
 [ -x "$PY" ] || PY="$(command -v python3)"
 
+# SecretStorage needs the session bus address even if the browser omits it.
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+  bus="${XDG_RUNTIME_DIR:-/run/user/$UID}/bus"
+  if [ -S "$bus" ]; then
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=$bus"
+  fi
+fi
+
+cd "$REPO"
 exec "$PY" -m icp.vault.host

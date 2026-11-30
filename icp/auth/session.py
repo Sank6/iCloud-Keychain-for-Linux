@@ -38,7 +38,7 @@ def _decode_key(stored: bytes | str | None) -> bytes | None:
     return key if len(key) == _KEY_SIZE else None
 
 
-def _key_from_secret_service() -> bytes | None:
+def _key_from_secret_service(*, create: bool) -> bytes | None:
     try:
         import secretstorage
     except Exception:
@@ -49,38 +49,48 @@ def _key_from_secret_service() -> bytes | None:
         if coll.is_locked() and coll.unlock():
             logger.warning("keyring unlock dismissed; using key file fallback")
             return None
-        unusable = 0
+        unusable = False
         for item in coll.search_items(_ATTRS):
             key = _decode_key(item.get_secret())
             if key is not None:
                 return key
-            unusable += 1
+            unusable = True
         if unusable:
-            logger.warning("keyring holds %d unusable master-key item(s); replacing them", unusable)
+            logger.warning("keyring returned an unusable ICP master key")
+        if unusable or not create:
+            return None
         key = nacl.utils.random(_KEY_SIZE)
-        coll.create_item(_LABEL, _ATTRS, base64.b64encode(key), replace=True)
+        coll.create_item(_LABEL, _ATTRS, base64.b64encode(key), replace=False)
         return key
     except Exception as e:  # dbus not running, no keyring, etc.
         logger.warning("Secret Service unavailable (%s); using key file fallback", e)
         return None
 
 
-def _key_from_file() -> bytes:
+def _key_from_file(*, create: bool) -> bytes:
     f = paths.fallback_key_file()
     if f.exists():
         key = _decode_key(f.read_bytes())
         if key is not None:
             return key
-        logger.warning("master key file %s is unusable; writing a fresh key", f)
+    if not create:
+        raise SessionError(
+            "The existing ICP master key is unavailable. If the key is lost, "
+            "run `icp logout`, then `icp login` to sign in again."
+        )
     key = nacl.utils.random(_KEY_SIZE)
     _write_private(f, base64.b64encode(key))
     logger.warning("Stored master key at %s (0600) - less safe than the keyring", f)
     return key
 
 
-def _master_key() -> bytes:
-    key = _key_from_secret_service()
-    return key if key is not None else _key_from_file()
+def _master_key(*, create: bool = True) -> bytes:
+    if create:
+        create = not any(f.exists() for f in (
+            paths.session_file(), paths.vault_file(), paths.aliases_file(),
+        ))
+    key = _key_from_secret_service(create=create)
+    return key if key is not None else _key_from_file(create=create)
 
 
 def _write_private(f, data: bytes) -> None:
@@ -100,7 +110,7 @@ def load() -> dict | None:
     f = paths.session_file()
     if not f.exists():
         return None
-    box = nacl.secret.SecretBox(_master_key())
+    box = nacl.secret.SecretBox(_master_key(create=False))
     try:
         return json.loads(box.decrypt(f.read_bytes()).decode())
     except nacl.exceptions.CryptoError as e:

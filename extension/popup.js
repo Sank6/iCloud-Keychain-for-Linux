@@ -67,7 +67,10 @@ async function main() {
   const ping = await send({ cmd: "ping" });
   if (!ping.ok) {
     subEl.textContent = "Not connected";
-    statusEl.innerHTML = `<span class="err">Host unavailable: ${ping.error || "?"}</span>`;
+    const error = document.createElement("span");
+    error.className = "err";
+    error.textContent = ping.error || "Unable to contact the host.";
+    statusEl.replaceChildren(error);
     return;
   }
   const domain = await activeDomain();

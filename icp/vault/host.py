@@ -21,6 +21,7 @@ import re
 import struct
 import sys
 
+from .. import paths
 from .. import totp as totp_codes
 
 
@@ -413,7 +414,6 @@ def _maybe_trigger_sync() -> None:
     import subprocess
     import time
 
-    from .. import paths
     try:
         max_age = int(os.environ.get("ICP_SYNC_MAX_AGE", str(6 * 3600)))
         if max_age <= 0:
@@ -435,19 +435,18 @@ def _maybe_trigger_sync() -> None:
 
 
 def main(argv=None) -> int:
-    """Serve the decrypted vault; fall back to an empty store so the extension can still
-    connect/ping when no vault has been synced yet. Hide My Email aliases are a best-effort
-    add-on (empty list if no cache exists yet - the host never touches the network itself,
-    the cache is only ever populated by `icp show`/`icp sync`)."""
+    """Serve the local vault and optionally its cached Hide My Email aliases."""
     _maybe_trigger_sync()
     try:
         from .store import load_vault
-        store = load_vault()
+        store = load_vault(strict=True)
     except Exception:
-        store = CredentialStore([])
+        if read_message() is not None:
+            write_message({"ok": False, "error": "Error reading the vault"})
+        return 0
     try:
         from ..hme.store import load_aliases
-        aliases = load_aliases()
+        aliases = load_aliases(strict=True)
     except Exception:
         aliases = []
     serve(store, aliases=aliases)

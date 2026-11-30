@@ -23,14 +23,16 @@ def save_vault(store: CredentialStore) -> None:
     f.chmod(0o600)
 
 
-def load_vault() -> CredentialStore:
+def load_vault(*, strict: bool = False) -> CredentialStore:
     f = paths.vault_file()
     if not f.exists():
         return CredentialStore([])
-    box = nacl.secret.SecretBox(_master_key())
+    box = nacl.secret.SecretBox(_master_key(create=False))
     try:
         data = json.loads(box.decrypt(f.read_bytes()).decode())
     except nacl.exceptions.CryptoError:
+        if strict:
+            raise
         logging.getLogger(__name__).warning("cannot decrypt %s with the current master key; "
                                             "discarding it - run `icp sync` to rebuild", f)
         f.unlink()
