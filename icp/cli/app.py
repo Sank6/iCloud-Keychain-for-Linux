@@ -15,12 +15,14 @@ from datetime import datetime, timezone
 import shutil
 import subprocess
 
+import requests
+
 from . import ui
 from .. import diag, paths
 from ..auth import grandslam as auth, icloud, session
 from ..auth.anisette import Anisette, AnisetteError
 from ..auth.device import Device
-from ..auth.gsa import GSAClient, GSAError
+from ..auth.gsa import GSAClient, GSAError, GSAServiceError
 from ..auth.session import SessionError
 from ..octagon import client as octagon
 from ..octagon.client import OctagonError
@@ -28,6 +30,12 @@ from ..totp import generate as totp_generate
 from ..transport.cloudkit import CloudKitError
 
 ICLOUD_AUTH_TOKEN = "com.apple.gs.icloud.auth"
+
+logger = logging.getLogger(__name__)
+
+# Apple's GrandSlam edge intermittently answers an HTML 503 to a second SRP login a few seconds
+# after the first - exactly what the join path does after the login one. One retry clears it.
+_GSA_EDGE_RETRY_DELAY = 5
 
 
 def _utc(ms: int) -> datetime:
@@ -46,11 +54,24 @@ def _hme_twofa_prompt() -> str:
     return ui.ask("6-digit Hide My Email code: ")
 
 
+def _gsa_login(device, anisette, username: str, password: str, twofa, *,
+               interactive: bool = True) -> tuple[GSAClient, dict]:
+    """SRP login against GrandSlam, retried once if the edge answered a non-plist/5xx response."""
+    for attempt in (1, 2):
+        gsa = GSAClient(device, anisette)
+        try:
+            return gsa, auth.authenticate(gsa, username, password, twofa, interactive=interactive)
+        except GSAServiceError as e:
+            if attempt == 2:
+                raise
+            logger.warning("%s - retrying in %ds", e, _GSA_EDGE_RETRY_DELAY)
+            time.sleep(_GSA_EDGE_RETRY_DELAY)
+
+
 def _mint_pet(device, anisette, username: str, password: str) -> str:
     """Mint a fresh GSA PET (password-equivalent token) for escrowproxy Basic auth. Silent on an
     already-trusted device (no 2FA re-prompt). Kept fresh per phase because the PET is short-lived."""
-    gsa = GSAClient(device, anisette)
-    spd = auth.authenticate(gsa, username, password, _twofa_prompt)
+    _, spd = _gsa_login(device, anisette, username, password, _twofa_prompt)
     _, pet, _ = auth.extract_pet(spd)
     return pet
 
@@ -122,8 +143,8 @@ def _mint_tokens(record: dict, username: str, password: str, device, anisette,
     """SRP login with the password, then exchange the fresh 5-min PET for a new ~7-day
     mmeAuthToken; update `record`'s token fields in place. Preserves any already-cached
     cloudKitUserId (so a re-auth need not re-run ckAppInit). Raises on failure."""
-    gsa = GSAClient(device, anisette)
-    spd = auth.authenticate(gsa, username, password, twofa, interactive=interactive)
+    gsa, spd = _gsa_login(device, anisette, username, password, twofa,
+                          interactive=interactive)
     dsid, pet, pet_expiry = auth.extract_pet(spd)
     if debug and log is not None:
         diag.dump(log, "GSA init response", gsa.last_init_response)
@@ -238,7 +259,7 @@ def cmd_login(args) -> int:
     try:
         _mint_tokens(record, username, password, device, anisette, log=log, debug=args.debug)
         mme_ok = True
-    except (GSAError, AnisetteError) as e:
+    except (GSAError, AnisetteError, requests.RequestException) as e:
         ui.err(f"sign-in failed: {e}")
         return 1
     except icloud.ICloudError as e:
@@ -352,7 +373,7 @@ def _fetch_aliases_best_effort(interactive: bool) -> list:
         aliases = HmeClient(base, sess.http).list()
         save_aliases(aliases)
         return aliases
-    except (webauth.WebAuthError, HmeError) as e:
+    except (webauth.WebAuthError, HmeError, requests.RequestException) as e:
         ui.warn(f"Hide My Email unavailable: {e}")
         return load_aliases()
 

@@ -163,12 +163,19 @@ class GSAClient:
         _check_code(resp, "trusted-device")
 
     def trigger_sms_factor(self, dsid: str, idms_token: str, phone_id: int = 1) -> None:
-        apple_tls.put(
+        resp = apple_tls.put(
             "https://gsa.apple.com/auth/verify/phone/",
             json={"phoneNumber": {"id": phone_id}, "mode": "sms"},
             headers=self._twofa_headers(dsid, idms_token),
             timeout=10,
         )
+        # Apple refuses texted codes (HTTP 403) for sign-ins that use anisette-server data.
+        if resp.status_code == 403:
+            raise GSAError(
+                "Apple refused to send an SMS verification code (HTTP 403): texted codes are not "
+                "allowed when the sign-in uses anisette-server data. Sign this Apple ID in on an "
+                "iPhone, iPad or Mac first, so the code can be pushed to that device instead."
+            )
 
     def submit_sms_factor(self, code: str, dsid: str, idms_token: str, phone_id: int = 1) -> None:
         body = {
