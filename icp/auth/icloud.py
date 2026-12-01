@@ -4,6 +4,7 @@ mints it from a fresh PET, get_account_settings returns the service-URL map. See
 import base64
 import logging
 import plistlib as plist
+import time
 
 import requests
 
@@ -31,6 +32,25 @@ class ICloudAuthExpired(ICloudError):
     """The mmeAuthToken itself is no longer accepted (HTTP 401) - only a sign-in repairs it."""
 
 
+def _post_retry(url: str, *, attempts: int = 3, **kwargs) -> requests.Response:
+    """POST to an Apple setup endpoint, retrying transient network failures.
+
+    These endpoints intermittently stall the TLS handshake or drop the connection, most often on
+    the first (cold) connection. Both callers below are safe to repeat: they only mint or read
+    tokens.
+    """
+    last: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            return requests.post(url, **kwargs)
+        except requests.RequestException as e:
+            last = e
+            logger.warning("%s: %s (attempt %d/%d)", url, e, attempt, attempts)
+            if attempt < attempts:
+                time.sleep(2 * attempt)
+    raise last
+
+
 def _basic(user: str, secret: str) -> str:
     return "Basic " + base64.b64encode(f"{user}:{secret}".encode()).decode()
 
@@ -56,7 +76,7 @@ def login_mobileme(username: str, pet: str, adsid: str, client_id: str,
     headers.update(identity_headers(device, anisette))
     headers["Authorization"] = _basic(username, pet)  # apple-id:PET (NOT dsid:PET)
 
-    resp = requests.post(url, headers=headers, data=body, timeout=20)
+    resp = _post_retry(url, headers=headers, data=body, timeout=20)
     logger.debug("loginDelegates -> HTTP %s (%d bytes)", resp.status_code, len(resp.content))
     data = plist.loads(resp.content)
 
@@ -91,7 +111,7 @@ def fetch_account_settings(record: dict, device: Device, anisette: Anisette,
     headers.update(identity_headers(device, anisette))
 
     try:
-        resp = requests.post(url, headers=headers, data="", timeout=20)
+        resp = _post_retry(url, headers=headers, data="", timeout=30)
     except requests.RequestException as e:
         raise ICloudError(f"network error talking to account settings: {e}") from e
     logger.debug("get_account_settings -> HTTP %s (%d bytes)",
