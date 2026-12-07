@@ -28,8 +28,8 @@ from .vault.host import Credential, is_wifi_password
 
 __all__ = [
     "Account", "Alias", "Credential", "EXIT_SKIPPED", "SyncResult", "SyncStatus", "Unavailable",
-    "account", "aliases", "credentials", "data_dir", "is_wifi_password", "sync", "sync_command",
-    "sync_status", "totp",
+    "account", "aliases", "credentials", "data_dir", "is_wifi_password", "keyring_in_use", "sync",
+    "sync_command", "sync_status", "totp",
 ]
 
 # `icp sync` exit code for a sync that was skipped (busy, too early, backing off, login needed).
@@ -83,6 +83,12 @@ class SyncResult:
 def data_dir():
     """The folder holding the encrypted vault, session and settings (a `pathlib.Path`)."""
     return paths.config_dir()
+
+
+def keyring_in_use() -> bool:
+    """False when the vault key had to be kept in a file because no Secret Service (KWallet,
+    GNOME Keyring) was available. Doesn't touch the keyring."""
+    return not paths.fallback_key_file().exists()
 
 
 def credentials() -> list[Credential]:

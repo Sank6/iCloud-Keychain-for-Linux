@@ -28,6 +28,7 @@ class ApiTests(unittest.TestCase):
         os.environ.pop("DBUS_SESSION_BUS_ADDRESS", None)
 
     def test_empty_before_first_sync(self):
+        self.assertTrue(api.keyring_in_use())
         self.assertEqual(api.credentials(), [])
         self.assertEqual(api.aliases(), [])
         self.assertIsNone(api.account())
@@ -63,6 +64,7 @@ class ApiTests(unittest.TestCase):
 
         save_vault(CredentialStore([api.Credential("a.com", "u", "p")]))
         paths.fallback_key_file().write_bytes(os.urandom(32))
+        self.assertFalse(api.keyring_in_use())
         with self.assertRaises(api.Unavailable):
             api.credentials()
         self.assertTrue(paths.vault_file().exists())
