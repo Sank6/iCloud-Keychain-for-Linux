@@ -16,7 +16,7 @@ import shutil
 import subprocess
 
 from . import ui
-from .. import diag, paths
+from .. import api, diag, paths
 from ..auth import grandslam as auth, icloud, session
 from ..auth.anisette import Anisette, AnisetteError
 from ..auth.device import Device
@@ -714,31 +714,15 @@ def cmd_sync(args) -> int:
 
 
 # `sync` skipped (busy, too early, backing off, login needed) - like sysexits EX_TEMPFAIL
-EXIT_SKIPPED = 75
+EXIT_SKIPPED = api.EXIT_SKIPPED
 
 
 def cmd_status(args) -> int:
     """Sync pacing state for status displays (no network, no secrets)."""
+    import dataclasses
     import json
-    import time as _time
-    from .. import ratelimit
 
-    st = ratelimit.load()
-    now = _time.time()
-    vault = paths.vault_file()
-    out = {
-        "signed_in": paths.session_file().exists(),
-        "last_success": st.get("last_success"),
-        "last_attempt": st.get("last_attempt"),
-        "next_allowed": (max(st.get("next_allowed", 0),
-                             st.get("last_attempt", 0) + ratelimit.MIN_INTERVAL)
-                         if st.get("last_attempt") else None),
-        "failures": st.get("failures", 0),
-        "needs_login": bool(st.get("needs_login")),
-        "last_error": st.get("last_error", ""),
-        "vault_mtime": vault.stat().st_mtime if vault.exists() else None,
-        "now": now,
-    }
+    out = dataclasses.asdict(api.sync_status())
     if getattr(args, "json", False):
         print(json.dumps(out))
         return 0

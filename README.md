@@ -139,6 +139,25 @@ if your sign-in has expired they stop and wait for `icp login`. `icp status` sho
 Shared password groups you created in the Passwords app are synced too; groups someone else
 shared with you are not yet.
 
+## Building on icp
+
+Frontends (desktop apps, tray icons, launchers) can use the Python API in `icp.api` instead of
+parsing `icp` output. It's offline and read-only like `icp show`; `sync()` runs `icp sync` in a
+child process, so pacing and locking are unchanged. Sign-in stays in the terminal.
+
+```python
+from icp import api
+
+for c in api.credentials():          # raises api.Unavailable if the keyring is locked
+    print(c.title or c.domain, c.username, api.totp(c))
+api.aliases()                        # Hide My Email, from the local cache
+api.account()                        # Apple ID, joined, sign-in expiry - no secrets
+api.sync_status()                    # same fields as `icp status --json`; safe to poll
+api.sync()                           # background sync; .ok / .skipped / .message
+```
+
+Only the names in `icp.api` are supported; everything else under `icp.` may change.
+
 ## All commands
 
 ```
