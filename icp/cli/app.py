@@ -5,8 +5,13 @@ stored. Only the resulting tokens are persisted, encrypted.
 
 Commands: login, show, sync, logout. `show` also folds in Hide My Email aliases.
 """
+from __future__ import annotations
+
 import argparse
 import base64
+import dataclasses
+import fcntl
+import json
 import logging
 import sys
 import time
@@ -16,10 +21,11 @@ import shutil
 import subprocess
 
 from . import ui
-from .. import diag, paths
+from .. import api, diag, paths, ratelimit
 from ..auth import grandslam as auth, icloud, session
 from ..auth.anisette import Anisette, AnisetteError
 from ..auth.device import Device
+from ..auth.grandslam import TwoFactorUnavailable
 from ..auth.gsa import GSAClient, GSAError
 from ..auth.session import SessionError
 from ..octagon import client as octagon
@@ -634,71 +640,68 @@ def _join_and_sync(s: dict, device, anisette, username: str, password: str) -> i
 
 
 def cmd_sync(args) -> int:
-    """Fetch the keychain zones and decrypt them into the vault (requires a prior join).
+    """Fetch the keychain zones and decrypt them into the vault (requires a prior join)."""
+    background = getattr(args, "background", False)
+    r = run_sync(force=getattr(args, "force", False), background=background,
+                 anisette=args.anisette, interactive=sys.stdin.isatty() and not background)
+    (ui.out if r.ok else ui.err)(r.message)
+    return r.code
+
+
+def run_sync(*, force: bool, background: bool, anisette: str | None,
+             interactive: bool) -> api.SyncResult:
+    """`icp sync` without the printing (also `api.sync()`): the result's code is the exit code
+    (0, EXIT_SKIPPED or 1) and its message the summary or the reason it stopped.
 
     Guarded by a non-blocking file lock so the periodic background trigger and a manual run
     can never overlap (a second sync exits immediately rather than racing on the vault)."""
-    import fcntl
-
-    from .. import ratelimit
-    from ..auth.grandslam import TwoFactorUnavailable
-
-    background = getattr(args, "background", False)
     lock = open(paths.sync_lock_file(), "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        ui.err("busy - another sync is already running")
-        return EXIT_SKIPPED
+        lock.close()
+        return api.SyncResult(api.EXIT_SKIPPED, "busy - another sync is already running")
 
     try:
         state = ratelimit.load()
-        allowed, why = ratelimit.may_sync(state, force=getattr(args, "force", False),
-                                          background=background)
+        allowed, why = ratelimit.may_sync(state, force=force, background=background)
         if not allowed:
-            ui.err(f"skipped: {why}")
-            return EXIT_SKIPPED
+            return api.SyncResult(api.EXIT_SKIPPED, f"skipped: {why}")
         ratelimit.record_attempt(state)
         s = session.load()
         if not s:
-            ui.err("not signed in - run: icp login")
-            return 1
+            return api.SyncResult(1, "not signed in - run: icp login")
         if not (s.get("octagon") or {}).get("peer_id"):
-            ui.err("not joined to the keychain - run: icp login")
-            return 1
+            return api.SyncResult(1, "not joined to the keychain - run: icp login")
         device = Device.load_or_create()
         # The cached cloudKitToken is short-lived; re-mint it from the mmeAuthToken before every
         # sync. If the mmeAuthToken has also expired, _ensure_fresh_tokens silently re-authenticates
         # with the saved password (no manual login), unless 2FA is required or no password is saved.
-        interactive = sys.stdin.isatty() and not background
         try:
-            anisette = Anisette(args.anisette)
-            _ensure_fresh_tokens(s, device, anisette, interactive=interactive,
+            client_anisette = Anisette(anisette)
+            _ensure_fresh_tokens(s, device, client_anisette, interactive=interactive,
                                  allow_password=not background)
             session.save(s)  # persist any freshly re-minted tokens
         except (icloud.ICloudAuthExpired, TwoFactorUnavailable) as e:
             ratelimit.record_failure(state, "iCloud login needed - run `icp login`", auth=True)
-            ui.err(f"iCloud login needed: {e}")
-            return 1
+            return api.SyncResult(1, f"iCloud login needed: {e}")
         except (icloud.ICloudError, AnisetteError, GSAError) as e:
             # GSAError here = a password sign-in failed: stop background syncs from retrying it
             ratelimit.record_failure(state, f"token refresh failed: {e}",
                                      auth=isinstance(e, GSAError),
                                      retry_after=getattr(e, "retry_after", None))
-            ui.err(f"could not refresh the iCloud token: {e}")
-            return 1
+            return api.SyncResult(1, f"could not refresh the iCloud token: {e}")
         try:
-            client = octagon.OctagonClient(s, device, anisette)
+            client = octagon.OctagonClient(s, device, client_anisette)
             session.save(s)  # persist the refreshed cloudKitToken + cloudKitUserId from ckAppInit
             n = client.sync_and_decrypt()
             session.save(s)  # persist the shared-groups container user id
         except (OctagonError, CloudKitError) as e:
             ratelimit.record_failure(state, f"sync failed: {e}",
                                      retry_after=getattr(e, "retry_after", None))
-            ui.err(f"sync failed: {e}")
-            return 1
+            return api.SyncResult(1, f"sync failed: {e}")
         ratelimit.record_success(state)
-        ui.out(f"Synced {n} credential(s) into the vault.")
+        message = f"Synced {n} credential(s) into the vault."
         # Best-effort, never interactive, at most once a day: the Hide My Email web session
         # signs in with the password once its trust expires - not something to repeat every
         # few minutes. Its 2FA is handled at login (cmd_login).
@@ -706,39 +709,18 @@ def cmd_sync(args) -> int:
             ratelimit.mark_hme(state)
             n_aliases = len(_fetch_aliases_best_effort(interactive=False))
             if n_aliases:
-                ui.out(f"Cached {n_aliases} Hide My Email alias(es).")
-        return 0
+                message += f"\nCached {n_aliases} Hide My Email alias(es)."
+        return api.SyncResult(0, message)
+    except SessionError as e:
+        return api.SyncResult(1, str(e))
     finally:
         fcntl.flock(lock, fcntl.LOCK_UN)
         lock.close()
 
 
-# `sync` skipped (busy, too early, backing off, login needed) - like sysexits EX_TEMPFAIL
-EXIT_SKIPPED = 75
-
-
 def cmd_status(args) -> int:
     """Sync pacing state for status displays (no network, no secrets)."""
-    import json
-    import time as _time
-    from .. import ratelimit
-
-    st = ratelimit.load()
-    now = _time.time()
-    vault = paths.vault_file()
-    out = {
-        "signed_in": paths.session_file().exists(),
-        "last_success": st.get("last_success"),
-        "last_attempt": st.get("last_attempt"),
-        "next_allowed": (max(st.get("next_allowed", 0),
-                             st.get("last_attempt", 0) + ratelimit.MIN_INTERVAL)
-                         if st.get("last_attempt") else None),
-        "failures": st.get("failures", 0),
-        "needs_login": bool(st.get("needs_login")),
-        "last_error": st.get("last_error", ""),
-        "vault_mtime": vault.stat().st_mtime if vault.exists() else None,
-        "now": now,
-    }
+    out = dataclasses.asdict(api.sync_status())
     if getattr(args, "json", False):
         print(json.dumps(out))
         return 0
