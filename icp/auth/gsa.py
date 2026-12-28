@@ -73,6 +73,9 @@ class GSAClient:
             "Connection": "close",
             "User-Agent": self.anisette.user_agent,
             "X-MMe-Client-Info": self.anisette.client_info,
+            # Upstream issue #36: Apple rejects GrandSlam requests that do not name the app.
+            "X-Apple-Client-App-Name": "iCloud Passwords for Linux",
+            "X-Apple-I-Client-Bundle-Id": "org.icp.linux",
         }
         try:
             resp = apple_tls.request_once(
@@ -136,7 +139,10 @@ class GSAClient:
         self.last_complete_response = complete
         logger.debug("GSA complete response keys: %s", list(complete))
         if "M2" not in complete:
-            raise GSAError(f"{stage}: complete failed: {_status(complete)}")
+            raise GSAError(
+                f"{stage}: complete failed: {_status(complete)} "
+                f"[sp={init['sp']} i={init['i']} salt={len(init['s'])}B B={len(init['B'])}B]"
+            )
         usr.verify_session(complete["M2"])
         if not usr.authenticated():
             raise GSAError("server session verification failed (imposter?)")
@@ -233,5 +239,8 @@ def _check_code(resp, kind: str) -> None:
         body = plist.loads(resp.content)
     except Exception:  # noqa: BLE001 - a rejected identity token answers 401 with no body
         body = {}
+        if resp.ok:
+            logger.warning("%s 2FA validation: HTTP %s but no plist (%s, %d bytes)", kind,
+                           resp.status_code, resp.headers.get("Content-Type"), len(resp.content))
     if body.get("ec") or not resp.ok:
         raise GSAError(f"{kind} 2FA code rejected: {body.get('em') or resp.status_code}")
